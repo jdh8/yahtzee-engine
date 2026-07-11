@@ -1,0 +1,63 @@
+<!doctype html>
+<!-- Headless smoke test: not shipped. Drives the wasm module and the
+     solver worker the same way app.js does, and writes PASS/FAIL
+     markers into the DOM for a --dump-dom grep. -->
+<meta charset="utf-8">
+<title>smoke</title>
+<pre id="out">running</pre>
+<script type="module">
+  import init, { WebGame } from './pkg/yahtzee_web.js';
+  const out = document.getElementById('out');
+  const say = (line) => { out.textContent += '\n' + line; };
+  try {
+    await init();
+    const game = new WebGame('12345');
+    let s = JSON.parse(game.snapshot());
+    if (s.turn !== 1 || s.rolled || s.total !== 0) throw new Error('bad initial snapshot');
+
+    // Play a full game: roll, hold two dice for fun, roll again, then
+    // score the first open row with a potential.
+    for (let turn = 0; turn < 13; turn++) {
+      s = JSON.parse(game.roll());
+      if (!s.rolled || s.rolls_left !== 2) throw new Error('first roll failed');
+      s = JSON.parse(game.toggle_hold(0));
+      if (!s.dice[0].held) throw new Error('hold failed');
+      s = JSON.parse(game.roll());
+      if (s.rolls_left !== 1) throw new Error('reroll failed');
+      const row = s.scorecard.find((r) => r.potential !== null);
+      if (!row) throw new Error('no scorable row');
+      s = JSON.parse(game.score(row.id));
+    }
+    if (!s.game_over) throw new Error('game did not end after 13 scores');
+    if (s.scorecard.some((r) => r.score === null)) throw new Error('card not full');
+    say(`GAME-OK total=${s.total}`);
+
+    // The advisor: wait for the worker to build the table, then ask
+    // about a fresh game's first roll.
+    const fresh = new WebGame('99');
+    JSON.parse(fresh.roll());
+    const query = fresh.solver_query();
+    if (!query) throw new Error('no solver query after a roll');
+    const worker = new Worker('./worker.js', { type: 'module' });
+    const rows = await new Promise((resolve, reject) => {
+      setTimeout(() => reject(new Error('advisor timed out')), 600000);
+      worker.onmessage = (e) => {
+        if (e.data.type === 'progress') {
+          out.textContent = out.textContent.replace(/\nBUILD.*$/, '');
+          say(`BUILD ${Math.round(e.data.p * 14)}/14`);
+          if (e.data.p >= 1) worker.postMessage({ query });
+        } else if (e.data.type === 'advice') {
+          resolve(e.data.rows);
+        }
+      };
+    });
+    if (!rows.length || rows.length > 6) throw new Error('bad advice length');
+    if (!rows[0].recommended) throw new Error('no recommendation');
+    const sorted = rows.every((r, i) => i === 0 || rows[i - 1].ev >= r.ev);
+    if (!sorted) throw new Error('advice not sorted');
+    say(`ADVICE-OK best="${rows[0].action}" ev=${rows[0].ev.toFixed(2)}`);
+    say('PASS');
+  } catch (err) {
+    say('FAIL: ' + err.message);
+  }
+</script>

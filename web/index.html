@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Yahtzee</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="log-hidden">
+  <header>
+    <h1>Yahtzee</h1>
+    <div id="score" class="score"></div>
+    <button id="newgame" class="quiet" title="Start a new game">New game</button>
+    <button id="hinttoggle" class="quiet" title="Show/hide the advisor (h)"></button>
+    <button id="logtoggle" class="quiet" title="Show/hide the log (l)"></button>
+  </header>
+  <main>
+    <div class="board">
+      <section id="card" class="scorecard"></section>
+      <section class="play">
+        <div id="dice" class="dice"></div>
+        <div class="actions">
+          <button id="roll">Roll</button>
+          <span id="banner" class="banner"></span>
+        </div>
+        <div id="hint" class="hint" hidden></div>
+      </section>
+    </div>
+  </main>
+  <aside id="log" class="log"></aside>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
