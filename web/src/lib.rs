@@ -175,7 +175,6 @@ struct Core {
     /// Slot values from the last roll; meaningless until `rolled`.
     faces: [u8; 5],
     held: [bool; 5],
-    rolled: bool,
     log: Vec<String>,
     mode: Mode,
     /// Plays seat 1 in Easy mode; idle otherwise.
@@ -189,7 +188,6 @@ impl Core {
             rng: StdRng::seed_from_u64(seed),
             faces: [1; 5],
             held: [false; 5],
-            rolled: false,
             log: Vec::new(),
             mode,
             bot: HeuristicBot::new(),
@@ -198,6 +196,13 @@ impl Core {
 
     fn dice(&self) -> Dice {
         Dice::from_faces(self.faces).expect("slots always hold valid faces")
+    }
+
+    /// Whether dice are on the table for the current seat this turn — the
+    /// engine's own flag, so it clears itself the instant a turn ends (human
+    /// or bot) and can never linger as a stale preview into the next turn.
+    fn rolled(&self) -> bool {
+        self.game.dice().is_some()
     }
 
     fn kept(&self) -> Keep {
@@ -251,11 +256,15 @@ impl Core {
         if !self.human_to_act() {
             return;
         }
-        // Mid-turn the engine expects the hold declaration first.
-        if self.game.phase() == Phase::AwaitingAction
-            && self.game.act(TurnAction::Reroll(self.kept())).is_err()
-        {
-            return;
+        match self.game.phase() {
+            // Mid-turn the engine expects the hold declaration first.
+            Phase::AwaitingAction if self.game.act(TurnAction::Reroll(self.kept())).is_err() => {
+                return;
+            }
+            // The turn's first roll: no holds can carry over from whoever
+            // held the tray last (a bot's turn reuses these slots).
+            Phase::AwaitingRoll => self.held = [false; 5],
+            _ => {}
         }
         for i in 0..5 {
             if !self.held[i] {
@@ -263,7 +272,6 @@ impl Core {
             }
         }
         self.game.roll(self.dice()).expect("a roll is due");
-        self.rolled = true;
         let seat = self.game.seat();
         self.log(
             seat,
@@ -272,7 +280,7 @@ impl Core {
     }
 
     fn toggle_hold(&mut self, die: usize) {
-        if die < 5 && self.rolled && self.game.rolls_left() > 0 && self.human_to_act() {
+        if die < 5 && self.rolled() && self.game.rolls_left() > 0 && self.human_to_act() {
             self.held[die] = !self.held[die];
         }
     }
@@ -284,15 +292,13 @@ impl Core {
         let Some(category) = category_from_id(id) else {
             return;
         };
-        if !self.rolled {
+        if !self.rolled() {
             return;
         }
         let seat = self.game.seat();
         if let Ok(Some(delta)) = self.game.act(TurnAction::Score(category)) {
             let line = self.score_line(category, &delta);
             self.log(seat, line);
-            self.held = [false; 5];
-            self.rolled = false;
             self.autoplay_bot();
         }
     }
@@ -358,7 +364,6 @@ impl Core {
             self.held[slot] = kept[i] > 0;
             kept[i] = kept[i].saturating_sub(1);
         }
-        self.rolled = true;
     }
 
     /// Rolls the Optimal bot's dice.  A no-op unless it is the bot's turn
@@ -437,7 +442,7 @@ impl Core {
         let seat = self.game.seat();
         // The dice preview — and thus a clickable card — belongs only to
         // the human whose turn it is, never an idle opponent or a bot.
-        let preview = (self.rolled && self.human_to_act()).then(|| self.dice());
+        let preview = (self.rolled() && self.human_to_act()).then(|| self.dice());
         let cards = (0..self.game.scorecards().len())
             .map(|s| {
                 let card = self.game.scorecard(s);
@@ -469,7 +474,7 @@ impl Core {
             players: self.game.scorecards().len(),
             your_turn: self.human_to_act(),
             rolls_left: self.game.rolls_left(),
-            rolled: self.rolled,
+            rolled: self.rolled(),
             dice: (0..5)
                 .map(|i| DieJson {
                     value: self.faces[i],
@@ -486,7 +491,7 @@ impl Core {
     /// The active human's decision point for the solver worker, or [`None`]
     /// while there is nothing to advise on (including a bot's turn).
     fn query(&self) -> Option<Query> {
-        (self.rolled && self.human_to_act()).then(|| Query {
+        (self.rolled() && self.human_to_act()).then(|| Query {
             state: self.game.scorecard(self.game.seat()).state().index(),
             dice: self.dice().to_string(),
             rolls_left: self.game.rolls_left(),
@@ -795,6 +800,33 @@ mod tests {
             .cards
             .iter()
             .all(|card| card.scorecard.iter().all(|row| row.score.is_some())));
+    }
+
+    /// After the Optimal bot scores, its dice must not linger as the human's
+    /// clickable preview: the tray is cleared and no card shows potentials.
+    #[test]
+    fn hard_bot_score_clears_the_tray() {
+        let mut core = Core::new(0x5EED, Mode::Hard);
+        // Human plays seat 0's turn to hand the clock to the bot.
+        core.roll();
+        let row = core.snapshot().cards[0]
+            .scorecard
+            .iter()
+            .find(|row| row.potential.is_some())
+            .expect("an open box")
+            .id;
+        core.score(row);
+        assert!(core.is_bot_turn());
+        // Bot rolls, then scores Chance (always legal on a fresh card).
+        core.bot_roll();
+        assert!(core.snapshot().rolled);
+        core.bot_apply(&BotMove::Score { id: "chance".to_owned() });
+        let snapshot = core.snapshot();
+        assert!(!snapshot.rolled, "the bot's dice must be cleared");
+        assert!(snapshot.your_turn);
+        assert!(snapshot.cards.iter().all(|card| {
+            card.scorecard.iter().all(|row| row.potential.is_none())
+        }));
     }
 
     /// With no rolls left and one box open, the Optimal bot must score it.
