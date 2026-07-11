@@ -3,6 +3,11 @@
 // snapshots and forwards clicks.  The optimal-play advisor lives in a web
 // worker (worker.js): the game is playable immediately while the worker
 // builds the solver table, and the Advisor panel lights up when it's ready.
+//
+// Modes: solo, hotseat two-player, and human-vs-bot (easy/hard).  The
+// Heuristic bot plays its turn inside the wasm `score()` call, so nothing
+// extra happens here; the Optimal bot has no table on the main thread, so
+// its turn is driven move by move against the worker (playBotTurn).
 import init, { WebGame } from './pkg/yahtzee_web.js';
 
 // Pip layout per face value, as cells of a 3×3 row-major grid.
@@ -17,11 +22,16 @@ const PIPS = {
 
 let game;
 let state; // the snapshot currently on screen
+let mode = 'solo';
 let worker;
 let solverProgress = 0; // 0..1, advisor usable at 1
 let currentQuery = ''; // the decision the advice on screen must match
+let botMoveResolve = null; // resolves the worker's reply during a bot turn
+let botRunning = false; // a playBotTurn loop is in flight
+let botPending = false; // a bot turn is waiting on the solver table
 
 const id = (x) => document.getElementById(x);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // localStorage throws in storage-blocked browsers; a preference is not
 // worth aborting startup over.
@@ -41,15 +51,30 @@ async function main() {
     if (e.data.type === 'progress') {
       solverProgress = e.data.p;
       updateHintButton();
-      // The last tick flips the advisor live; ask about the current spot.
-      if (solverProgress >= 1) requestAdvice();
-      else renderHint(null);
+      if (solverProgress >= 1) {
+        requestAdvice();
+        if (botPending) playBotTurn();
+      } else {
+        renderHint(null);
+        if (botPending) render(); // refresh the "building n/14" status
+      }
     } else if (e.data.type === 'advice' && e.data.query === currentQuery) {
       renderHint(e.data.rows);
+    } else if (e.data.type === 'botmove' && botMoveResolve) {
+      const resolve = botMoveResolve;
+      botMoveResolve = null;
+      resolve(e.data.move);
     }
   };
   id('roll').onclick = () => act('roll');
   id('newgame').onclick = newGame;
+  mode = store.get('mode') || 'solo';
+  id('mode').value = mode;
+  id('mode').onchange = () => {
+    mode = id('mode').value;
+    store.set('mode', mode);
+    newGame();
+  };
   const toggleLog = () => {
     document.body.classList.toggle('log-hidden');
     updateLogButton();
@@ -79,22 +104,57 @@ async function main() {
 
 function newGame() {
   const seed = String(Math.floor(Math.random() * 2 ** 53));
+  botPending = false;
   if (game) {
-    state = JSON.parse(game.new_game(seed));
+    state = JSON.parse(game.new_game(seed, mode));
   } else {
-    game = new WebGame(seed);
+    game = new WebGame(seed, mode);
     state = JSON.parse(game.snapshot());
   }
   render();
   requestAdvice();
 }
 
-/** Applies one engine method and redraws.  Illegal clicks are no-ops:
- *  the engine returns the unchanged snapshot. */
+/** Applies one engine method and redraws.  Illegal clicks are no-ops: the
+ *  engine returns the unchanged snapshot.  If the move hands the turn to the
+ *  Optimal bot, drive its turn. */
 function act(method, ...args) {
   if (!game) return;
   state = JSON.parse(game[method](...args));
   render();
+  requestAdvice();
+  if (game.is_bot_turn()) playBotTurn();
+}
+
+/** Drives the Optimal bot's whole turn against the worker, one roll and one
+ *  decision at a time.  Waits for the solver table if it is still building. */
+async function playBotTurn() {
+  if (botRunning || !game.is_bot_turn()) return;
+  if (solverProgress < 1) {
+    botPending = true;
+    render();
+    return;
+  }
+  botRunning = true;
+  botPending = false;
+  try {
+    while (game.is_bot_turn()) {
+      state = JSON.parse(game.bot_roll());
+      render();
+      await sleep(600);
+      const query = game.bot_query();
+      if (!query) break;
+      const move = await new Promise((resolve) => {
+        botMoveResolve = resolve;
+        worker.postMessage({ botMove: query });
+      });
+      state = JSON.parse(game.bot_apply(move));
+      render();
+      await sleep(400);
+    }
+  } finally {
+    botRunning = false;
+  }
   requestAdvice();
 }
 
@@ -119,19 +179,48 @@ function requestAdvice() {
   }
 }
 
+// Whose turn it is, phrased for the status line.
+function turnOwner(s) {
+  const label = s.cards[s.seat].label;
+  if (label === 'Bot') {
+    return solverProgress < 1
+      ? `Bot is thinking… (building ${Math.round(solverProgress * 14)}/14)`
+      : 'Bot is playing…';
+  }
+  return label === 'You' ? 'Your turn' : `${label}'s turn`;
+}
+
+function statusLine(s) {
+  const turn = `Turn ${s.turn}/13`;
+  if (s.players === 1) return `${turn} · Total ${s.cards[0].total}`;
+  return `${turnOwner(s)} · ${turn}`;
+}
+
+function finalLine(s) {
+  if (s.players === 1) return `Final score ${s.cards[0].total}`;
+  return `Final ${s.cards[0].total}–${s.cards[1].total}`;
+}
+
+function winnerText(s) {
+  if (s.players === 1) return `Game over — ${s.cards[0].total} points!`;
+  if (s.winner === null) return `Tie — ${s.cards[0].total} each!`;
+  const label = s.cards[s.winner].label;
+  const verb = label === 'You' ? 'You win' : `${label} wins`;
+  return `${verb}, ${s.cards[s.winner].total}–${s.cards[1 - s.winner].total}!`;
+}
+
 function render() {
   const s = state;
-  id('score').textContent = s.game_over
-    ? `Final score ${s.total}`
-    : `Turn ${s.turn}/13 · Total ${s.total}`;
-  id('banner').textContent = s.game_over ? `Game over — ${s.total} points!` : '';
+  document.body.classList.toggle('two-player', s.players > 1);
+  id('score').textContent = s.game_over ? finalLine(s) : statusLine(s);
+  id('banner').textContent = s.game_over ? winnerText(s) : '';
 
   const roll = id('roll');
   roll.textContent = `Roll (${s.rolls_left} left)`;
-  roll.disabled = s.game_over || s.rolls_left === 0;
+  roll.disabled = !s.your_turn || s.rolls_left === 0;
 
   renderDice(s);
-  renderCard(s);
+  renderCards(s);
 
   const log = id('log');
   log.replaceChildren(el('h2', {}, 'Log'));
@@ -147,7 +236,7 @@ function renderDice(s) {
       tray.append(el('div', { className: 'die slot' }));
       return;
     }
-    const canHold = !s.game_over && s.rolls_left > 0;
+    const canHold = s.your_turn && s.rolls_left > 0;
     const node = el('div', {
       className: 'die' + (die.held ? ' held' : '') + (canHold ? ' clickable' : ''),
       title: canHold ? `Hold/release (${i + 1})` : '',
@@ -162,9 +251,23 @@ function renderDice(s) {
   });
 }
 
-function renderCard(s) {
-  const card = id('card');
-  card.replaceChildren();
+function renderCards(s) {
+  const cards = id('cards');
+  cards.replaceChildren();
+  s.cards.forEach((card, i) => {
+    const box = el('section', { className: 'scorecard' });
+    // Whose-turn / winner highlights only make sense with an opponent.
+    if (s.players > 1) {
+      if (!s.game_over && i === s.seat) box.classList.add('active');
+      if (s.game_over && s.winner === i) box.classList.add('winner');
+    }
+    if (card.label) box.append(el('div', { className: 'cardname' }, card.label));
+    renderRows(box, card, s);
+    cards.append(box);
+  });
+}
+
+function renderRows(box, card, s) {
   const row = (r) => {
     const right = r.score !== null
       ? el('span', { className: 'val' }, String(r.score))
@@ -177,17 +280,17 @@ function renderCard(s) {
     }
     return node;
   };
-  for (const r of s.scorecard.slice(0, 6)) card.append(row(r));
-  card.append(el('div', { className: 'srow rule' },
+  for (const r of card.scorecard.slice(0, 6)) box.append(row(r));
+  box.append(el('div', { className: 'srow rule' },
     el('span', {}, 'Upper section'),
-    el('span', {}, `${s.upper_total} / 63 (+${s.upper_bonus || 35} bonus)`)));
-  for (const r of s.scorecard.slice(6)) card.append(row(r));
-  card.append(el('div', { className: 'srow rule' },
+    el('span', {}, `${card.upper_total} / 63 (+${card.upper_bonus || 35} bonus)`)));
+  for (const r of card.scorecard.slice(6)) box.append(row(r));
+  box.append(el('div', { className: 'srow rule' },
     el('span', {}, 'Yahtzee bonuses'),
-    el('span', {}, `${s.yahtzee_bonuses} × 100`)));
-  card.append(el('div', { className: 'srow rule grand' },
+    el('span', {}, `${card.yahtzee_bonuses} × 100`)));
+  box.append(el('div', { className: 'srow rule grand' },
     el('span', {}, 'Total'),
-    el('span', {}, String(s.total))));
+    el('span', {}, String(card.total))));
 }
 
 function renderHint(rows) {
@@ -200,8 +303,10 @@ function renderHint(rows) {
     return;
   }
   if (!currentQuery) {
-    hint.append(el('p', { className: 'hint-note' },
-      state && state.game_over ? 'The game is over.' : 'Roll first.'));
+    const note = state && state.game_over ? 'The game is over.'
+      : state && !state.your_turn ? 'Waiting for the other player…'
+      : 'Roll first.';
+    hint.append(el('p', { className: 'hint-note' }, note));
     return;
   }
   if (!rows) {
@@ -210,11 +315,12 @@ function renderHint(rows) {
   }
   hint.append(el('div', { className: 'hint-row hint-head' },
     el('span', {}, 'Action'), el('span', {}, 'Expected final score')));
+  const banked = state.cards[state.seat].total;
   for (const r of rows) {
     // The solver reports expected FURTHER points; add what's already
     // banked so the column really is the expected final score.
     hint.append(el('div', { className: 'hint-row' + (r.recommended ? ' best' : '') },
-      el('span', {}, r.action), el('span', {}, (state.total + r.ev).toFixed(1))));
+      el('span', {}, r.action), el('span', {}, (banked + r.ev).toFixed(1))));
   }
 }
 

@@ -6,16 +6,26 @@
 //! category.  Dice get positions and hold flags here (the engine speaks
 //! multisets); everything else is a straight projection of engine state.
 //!
-//! Two facades share the wasm module: [`WebGame`] runs the game on the
-//! main thread, and [`WebSolver`] builds the optimal-play table inside a
-//! web worker, one tier per [`build_step`](WebSolver::build_step), then
-//! answers [`advise`](WebSolver::advise) queries against it.
+//! Four modes share the machinery.  Seat 0 is the local human; in the two
+//! bot modes seat 1 is the computer.  Solo and hotseat two-player run
+//! entirely on the main thread, as does the Heuristic bot (it plays its
+//! turn synchronously right after the human scores).  The Optimal bot needs
+//! the solver table, which lives in the worker, so its turn is driven move
+//! by move from JS: [`bot_roll`](WebGame::bot_roll), then the worker's
+//! [`best_move`](WebSolver::best_move), then [`bot_apply`](WebGame::bot_apply).
+//!
+//! Two facades share the wasm module: [`WebGame`] runs the game on the main
+//! thread, and [`WebSolver`] builds the optimal-play table inside a web
+//! worker, one tier per [`build_step`](WebSolver::build_step).
 
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
-use yahtzee_engine::{Category, Dice, Game, Keep, Phase, Solver, State, TurnAction};
+use yahtzee_engine::{
+    Category, Dice, Game, HeuristicBot, Keep, Phase, ScoreDelta, Solver, State, Strategy,
+    TurnAction,
+};
 
 /// Stable scorecard row ids the UI keys on.
 const IDS: [&str; 13] = [
@@ -59,24 +69,41 @@ struct RowJson {
     label: &'static str,
     score: Option<u8>,
     /// What the current dice would write in this open row, joker rules
-    /// applied; [`None`] while unrolled, filled, or joker-forbidden.
+    /// applied; [`None`] while unrolled, filled, joker-forbidden, or when
+    /// this is not the active human's card.
     potential: Option<u8>,
+}
+
+/// One player's card.
+#[derive(Serialize)]
+struct CardJson {
+    /// Display name: `"You"`/`"Bot"`, `"Player 1"`/`"Player 2"`, or empty
+    /// in solo.
+    label: &'static str,
+    scorecard: Vec<RowJson>,
+    upper_total: u8,
+    upper_bonus: u8,
+    yahtzee_bonuses: u8,
+    total: u16,
 }
 
 #[derive(Serialize)]
 struct Snapshot {
     /// The 1-based turn number, `1..=13`.
     turn: u8,
+    /// The seat to act, `0..players`.
+    seat: usize,
+    players: usize,
+    /// Whether the human may act now (false while the Optimal bot plays).
+    your_turn: bool,
     rolls_left: u8,
     /// Whether dice are showing (false at the very start of a turn).
     rolled: bool,
     dice: Vec<DieJson>,
-    scorecard: Vec<RowJson>,
-    upper_total: u8,
-    upper_bonus: u8,
-    yahtzee_bonuses: u8,
-    total: u16,
+    cards: Vec<CardJson>,
     game_over: bool,
+    /// The lone leading seat once `game_over`; [`None`] mid-game or on a tie.
+    winner: Option<usize>,
     log: Vec<String>,
 }
 
@@ -95,11 +122,53 @@ struct AdviceRow {
     recommended: bool,
 }
 
+/// The Optimal bot's chosen move, worker to main thread and back into
+/// [`WebGame::bot_apply`].
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum BotMove {
+    Score { id: String },
+    Reroll { keep: String },
+}
+
+/// Which kind of game is running.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// One human, with the advisor — the classic solo card.
+    Solo,
+    /// Two humans sharing the screen.
+    Hotseat,
+    /// Human (seat 0) versus the Heuristic bot (seat 1).
+    Easy,
+    /// Human (seat 0) versus the Optimal bot (seat 1).
+    Hard,
+}
+
+impl Mode {
+    fn parse(mode: &str) -> Self {
+        match mode {
+            "hotseat" => Self::Hotseat,
+            "easy" => Self::Easy,
+            "hard" => Self::Hard,
+            _ => Self::Solo,
+        }
+    }
+
+    fn players(self) -> usize {
+        if self == Self::Solo { 1 } else { 2 }
+    }
+
+    /// The seat a bot occupies, if any.
+    fn bot_seat(self) -> Option<usize> {
+        matches!(self, Self::Easy | Self::Hard).then_some(1)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The game, native-testable
 // ---------------------------------------------------------------------------
 
-/// A single-player game with positional dice, driven one click at a time.
+/// A game with positional dice, driven one click at a time.
 struct Core {
     game: Game,
     rng: StdRng,
@@ -108,17 +177,22 @@ struct Core {
     held: [bool; 5],
     rolled: bool,
     log: Vec<String>,
+    mode: Mode,
+    /// Plays seat 1 in Easy mode; idle otherwise.
+    bot: HeuristicBot,
 }
 
 impl Core {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, mode: Mode) -> Self {
         Self {
-            game: Game::new(1),
+            game: Game::new(mode.players()),
             rng: StdRng::seed_from_u64(seed),
             faces: [1; 5],
             held: [false; 5],
             rolled: false,
             log: Vec::new(),
+            mode,
+            bot: HeuristicBot::new(),
         }
     }
 
@@ -134,9 +208,47 @@ impl Core {
         Keep::from_counts(counts).expect("at most five held dice")
     }
 
-    /// Rolls every unheld die.  A no-op unless the rules allow it.
+    /// Whether a human is on the clock — always so outside the bot modes,
+    /// and never once the game is over.
+    fn human_to_act(&self) -> bool {
+        !self.game.is_over() && self.mode.bot_seat() != Some(self.game.seat())
+    }
+
+    /// A seat's name for the card header and the log.
+    fn seat_label(&self, seat: usize) -> &'static str {
+        match self.mode {
+            Mode::Solo => "",
+            Mode::Hotseat => ["Player 1", "Player 2"][seat],
+            Mode::Easy | Mode::Hard => ["You", "Bot"][seat],
+        }
+    }
+
+    /// Appends a log line, tagged with the acting seat in multiplayer.
+    fn log(&mut self, seat: usize, message: String) {
+        let label = self.seat_label(seat);
+        self.log.push(if label.is_empty() {
+            message
+        } else {
+            format!("{label} · {message}")
+        });
+    }
+
+    /// The scoring line for the log, bonuses noted.
+    fn score_line(&self, category: Category, delta: &ScoreDelta) -> String {
+        let mut line = format!("{}: {} points", category.name(), delta.value);
+        if delta.yahtzee_bonus {
+            line.push_str(" (+100 Yahtzee bonus)");
+        }
+        if delta.upper_bonus {
+            line.push_str(" (+35 upper bonus)");
+        }
+        line
+    }
+
+    /// Rolls every unheld die.  A no-op unless the rules allow it and a
+    /// human is to act.
     fn roll(&mut self) {
-        if self.game.is_over() {
+        if !self.human_to_act() {
             return;
         }
         // Mid-turn the engine expects the hold declaration first.
@@ -152,47 +264,210 @@ impl Core {
         }
         self.game.roll(self.dice()).expect("a roll is due");
         self.rolled = true;
-        self.log.push(format!(
-            "Turn {}: rolled {}",
-            self.game.round() + 1,
-            self.dice()
-        ));
+        let seat = self.game.seat();
+        self.log(
+            seat,
+            format!("Turn {}: rolled {}", self.game.round() + 1, self.dice()),
+        );
     }
 
     fn toggle_hold(&mut self, die: usize) {
-        if die < 5 && self.rolled && self.game.rolls_left() > 0 && !self.game.is_over() {
+        if die < 5 && self.rolled && self.game.rolls_left() > 0 && self.human_to_act() {
             self.held[die] = !self.held[die];
         }
     }
 
     fn score(&mut self, id: &str) {
+        if !self.human_to_act() {
+            return;
+        }
         let Some(category) = category_from_id(id) else {
             return;
         };
         if !self.rolled {
             return;
         }
+        let seat = self.game.seat();
         if let Ok(Some(delta)) = self.game.act(TurnAction::Score(category)) {
-            let mut line = format!("{}: {} points", category.name(), delta.value);
-            if delta.yahtzee_bonus {
-                line.push_str(" (+100 Yahtzee bonus)");
-            }
-            if delta.upper_bonus {
-                line.push_str(" (+35 upper bonus)");
-            }
-            self.log.push(line);
+            let line = self.score_line(category, &delta);
+            self.log(seat, line);
             self.held = [false; 5];
             self.rolled = false;
+            self.autoplay_bot();
         }
     }
 
+    /// Plays the Heuristic bot's whole turn(s) in place — the loop from
+    /// `examples/play.rs`.  A no-op outside Easy mode or the bot's seat.
+    fn autoplay_bot(&mut self) {
+        while self.mode == Mode::Easy
+            && !self.game.is_over()
+            && self.mode.bot_seat() == Some(self.game.seat())
+        {
+            let seat = self.game.seat();
+            let dice = self.game.roll_with(&mut self.rng).expect("a roll is due");
+            self.log(seat, format!("Turn {}: rolled {dice}", self.game.round() + 1));
+            loop {
+                let action = {
+                    let view = self.game.view();
+                    if view.rolls_left() > 0 {
+                        self.bot.choose_action(&view)
+                    } else {
+                        TurnAction::Score(self.bot.choose_category(&view))
+                    }
+                };
+                match action {
+                    TurnAction::Reroll(keep) => {
+                        self.game
+                            .act(TurnAction::Reroll(keep))
+                            .expect("the bot rerolls legally");
+                        let dice = self.game.roll_with(&mut self.rng).expect("a roll is due");
+                        self.log(seat, format!("keeps [{keep}], rolled {dice}"));
+                    }
+                    TurnAction::Score(category) => {
+                        let delta = self
+                            .game
+                            .act(TurnAction::Score(category))
+                            .expect("the bot scores legally")
+                            .expect("scoring returns a delta");
+                        let line = self.score_line(category, &delta);
+                        self.log(seat, line);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the Optimal bot is on the clock and awaits main-thread
+    /// orchestration (`bot_roll` / `bot_apply`).
+    fn is_bot_turn(&self) -> bool {
+        self.mode == Mode::Hard
+            && !self.game.is_over()
+            && self.mode.bot_seat() == Some(self.game.seat())
+    }
+
+    /// Mirrors the engine's dice into the positional tray, marking the dice
+    /// kept from last roll — so the Optimal bot's roll shows on screen.
+    fn sync_tray(&mut self) {
+        let dice = self.game.dice().expect("dice are showing");
+        let mut kept = self.game.kept().counts();
+        for (slot, face) in dice.faces().enumerate() {
+            self.faces[slot] = face;
+            let i = usize::from(face - 1);
+            self.held[slot] = kept[i] > 0;
+            kept[i] = kept[i].saturating_sub(1);
+        }
+        self.rolled = true;
+    }
+
+    /// Rolls the Optimal bot's dice.  A no-op unless it is the bot's turn
+    /// with a roll due.
+    fn bot_roll(&mut self) {
+        if !self.is_bot_turn() || self.game.phase() != Phase::AwaitingRoll {
+            return;
+        }
+        let seat = self.game.seat();
+        let first = self.game.kept().is_empty();
+        let dice = self.game.roll_with(&mut self.rng).expect("a roll is due");
+        self.sync_tray();
+        let message = if first {
+            format!("Turn {}: rolled {dice}", self.game.round() + 1)
+        } else {
+            format!("rolled {dice}")
+        };
+        self.log(seat, message);
+    }
+
+    /// The Optimal bot's current decision point for the worker.
+    fn bot_query(&self) -> Option<Query> {
+        let dice = self.game.dice()?;
+        self.is_bot_turn().then(|| Query {
+            state: self.game.scorecard(self.game.seat()).state().index(),
+            dice: dice.to_string(),
+            rolls_left: self.game.rolls_left(),
+        })
+    }
+
+    /// Applies the bot's chosen move through the engine.  A reroll leaves
+    /// the bot on the clock (roll again); a score ends its turn.
+    fn bot_apply(&mut self, mv: &BotMove) {
+        if !self.is_bot_turn() {
+            return;
+        }
+        let seat = self.game.seat();
+        match mv {
+            BotMove::Reroll { keep } => {
+                let Ok(keep) = keep.parse::<Keep>() else {
+                    return;
+                };
+                if self.game.act(TurnAction::Reroll(keep)).is_ok() {
+                    let message = if keep.is_empty() {
+                        "rerolls all".to_owned()
+                    } else {
+                        format!("keeps [{keep}]")
+                    };
+                    self.log(seat, message);
+                }
+            }
+            BotMove::Score { id } => {
+                let Some(category) = category_from_id(id) else {
+                    return;
+                };
+                if let Ok(Some(delta)) = self.game.act(TurnAction::Score(category)) {
+                    let line = self.score_line(category, &delta);
+                    self.log(seat, line);
+                }
+            }
+        }
+    }
+
+    /// The lone leading seat, or [`None`] on a tie.  Read at game over.
+    fn winner(&self) -> Option<usize> {
+        let totals = self.game.totals();
+        let best = *totals.iter().max()?;
+        let mut leaders = totals.iter().enumerate().filter(|&(_, &total)| total == best);
+        let leader = leaders.next().map(|(seat, _)| seat);
+        // A unique maximum is a winner; a shared one is a tie.
+        leaders.next().map_or(leader, |_| None)
+    }
+
     fn snapshot(&self) -> Snapshot {
-        let card = self.game.scorecard(0);
         let game_over = self.game.is_over();
-        let dice = self.rolled.then(|| self.dice());
-        let state = card.state();
+        let seat = self.game.seat();
+        // The dice preview — and thus a clickable card — belongs only to
+        // the human whose turn it is, never an idle opponent or a bot.
+        let preview = (self.rolled && self.human_to_act()).then(|| self.dice());
+        let cards = (0..self.game.scorecards().len())
+            .map(|s| {
+                let card = self.game.scorecard(s);
+                let state = card.state();
+                let dice = if s == seat { preview } else { None };
+                CardJson {
+                    label: self.seat_label(s),
+                    scorecard: Category::ALL
+                        .into_iter()
+                        .map(|category| RowJson {
+                            id: category_id(category),
+                            label: category.name(),
+                            score: card.get(category),
+                            potential: dice
+                                .and_then(|dice| state.apply(category, dice))
+                                .map(|delta| delta.value),
+                        })
+                        .collect(),
+                    upper_total: card.upper_subtotal(),
+                    upper_bonus: card.upper_bonus(),
+                    yahtzee_bonuses: card.yahtzee_bonuses(),
+                    total: card.total(),
+                }
+            })
+            .collect();
         Snapshot {
             turn: self.game.round().min(12) + 1,
+            seat,
+            players: self.game.scorecards().len(),
+            your_turn: self.human_to_act(),
             rolls_left: self.game.rolls_left(),
             rolled: self.rolled,
             dice: (0..5)
@@ -201,31 +476,18 @@ impl Core {
                     held: self.held[i],
                 })
                 .collect(),
-            scorecard: Category::ALL
-                .into_iter()
-                .map(|category| RowJson {
-                    id: category_id(category),
-                    label: category.name(),
-                    score: card.get(category),
-                    potential: dice
-                        .and_then(|dice| state.apply(category, dice))
-                        .map(|delta| delta.value),
-                })
-                .collect(),
-            upper_total: card.upper_subtotal(),
-            upper_bonus: card.upper_bonus(),
-            yahtzee_bonuses: card.yahtzee_bonuses(),
-            total: card.total(),
+            cards,
             game_over,
+            winner: game_over.then(|| self.winner()).flatten(),
             log: self.log.clone(),
         }
     }
 
-    /// The current decision point for the solver worker, or [`None`]
-    /// while there is nothing to advise on.
+    /// The active human's decision point for the solver worker, or [`None`]
+    /// while there is nothing to advise on (including a bot's turn).
     fn query(&self) -> Option<Query> {
-        (self.rolled && !self.game.is_over()).then(|| Query {
-            state: self.game.scorecard(0).state().index(),
+        (self.rolled && self.human_to_act()).then(|| Query {
+            state: self.game.scorecard(self.game.seat()).state().index(),
             dice: self.dice().to_string(),
             rolls_left: self.game.rolls_left(),
         })
@@ -285,6 +547,20 @@ fn advice(solver: &mut Solver, query: &Query) -> Vec<AdviceRow> {
     rows
 }
 
+/// The solver's optimal move for one decision point, for the Optimal bot.
+fn best_move(solver: &mut Solver, query: &Query) -> Option<BotMove> {
+    let state = State::from_index(query.state)?;
+    let dice = query.dice.parse::<Dice>().ok()?;
+    Some(match solver.best_action(state, dice, query.rolls_left) {
+        TurnAction::Score(category) => BotMove::Score {
+            id: category_id(category).to_owned(),
+        },
+        TurnAction::Reroll(keep) => BotMove::Reroll {
+            keep: keep.to_string(),
+        },
+    })
+}
+
 // ---------------------------------------------------------------------------
 // wasm facades
 // ---------------------------------------------------------------------------
@@ -298,12 +574,13 @@ pub struct WebGame {
 #[wasm_bindgen]
 impl WebGame {
     /// Starts a game from a decimal seed string (JS numbers lose u64
-    /// precision, so the seed travels as text).
+    /// precision, so the seed travels as text) and a mode: `solo`,
+    /// `hotseat`, `easy`, or `hard`.
     #[wasm_bindgen(constructor)]
     #[must_use]
-    pub fn new(seed: &str) -> Self {
+    pub fn new(seed: &str, mode: &str) -> Self {
         Self {
-            core: Core::new(seed.parse().unwrap_or(0)),
+            core: Core::new(seed.parse().unwrap_or(0), Mode::parse(mode)),
         }
     }
 
@@ -325,26 +602,59 @@ impl WebGame {
         self.snapshot()
     }
 
-    /// Scores the row with this id and returns the fresh snapshot.
+    /// Scores the row with this id and returns the fresh snapshot.  In Easy
+    /// mode the bot's reply turn is played out before returning.
     pub fn score(&mut self, id: &str) -> String {
         self.core.score(id);
         self.snapshot()
     }
 
-    /// Abandons the game and starts over with a new seed.
-    pub fn new_game(&mut self, seed: &str) -> String {
-        self.core = Core::new(seed.parse().unwrap_or(0));
+    /// Abandons the game and starts over with a new seed and mode.
+    pub fn new_game(&mut self, seed: &str, mode: &str) -> String {
+        self.core = Core::new(seed.parse().unwrap_or(0), Mode::parse(mode));
         self.snapshot()
     }
 
-    /// The current decision point as JSON for the solver worker, or an
-    /// empty string while there is nothing to advise on.
+    /// The active human's decision point as JSON for the solver worker, or
+    /// an empty string while there is nothing to advise on.
     #[must_use]
     pub fn solver_query(&self) -> String {
         self.core
             .query()
             .map(|query| serde_json::to_string(&query).expect("queries serialize"))
             .unwrap_or_default()
+    }
+
+    /// Whether the Optimal bot is to move (Hard mode); the UI then drives
+    /// [`bot_roll`](Self::bot_roll)/[`bot_apply`](Self::bot_apply).
+    #[must_use]
+    pub fn is_bot_turn(&self) -> bool {
+        self.core.is_bot_turn()
+    }
+
+    /// Rolls the Optimal bot's dice and returns the fresh snapshot.
+    pub fn bot_roll(&mut self) -> String {
+        self.core.bot_roll();
+        self.snapshot()
+    }
+
+    /// The Optimal bot's decision point as JSON for the worker, or empty if
+    /// none is due.
+    #[must_use]
+    pub fn bot_query(&self) -> String {
+        self.core
+            .bot_query()
+            .map(|query| serde_json::to_string(&query).expect("queries serialize"))
+            .unwrap_or_default()
+    }
+
+    /// Applies the worker's [`WebSolver::best_move`] reply and returns the
+    /// fresh snapshot.
+    pub fn bot_apply(&mut self, move_json: &str) -> String {
+        if let Ok(mv) = serde_json::from_str::<BotMove>(move_json) {
+            self.core.bot_apply(&mv);
+        }
+        self.snapshot()
     }
 }
 
@@ -385,23 +695,34 @@ impl WebSolver {
             .unwrap_or_default();
         serde_json::to_string(&rows).expect("advice serializes")
     }
+
+    /// The Optimal bot's move for a [`WebGame::bot_query`] payload, as the
+    /// JSON [`WebGame::bot_apply`] consumes, or empty on a bad query.
+    pub fn best_move(&mut self, query: &str) -> String {
+        serde_json::from_str::<Query>(query)
+            .ok()
+            .and_then(|query| best_move(&mut self.solver, &query))
+            .map(|mv| serde_json::to_string(&mv).expect("a move serializes"))
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A scripted full game: always score the first open row with a
-    /// non-null potential; the pipeline must reach `game_over` with a
-    /// full, consistent card in exactly 13 scores.
+    /// A scripted full solo game: always score the first open row with a
+    /// non-null potential; the pipeline must reach `game_over` with a full,
+    /// consistent card in exactly 13 scores.
     #[test]
     fn a_full_game_reaches_game_over() {
-        let mut core = Core::new(0x5EED);
+        let mut core = Core::new(0x5EED, Mode::Solo);
         for _ in 0..13 {
             core.roll();
             let snapshot = core.snapshot();
             assert!(snapshot.rolled);
-            let row = snapshot
+            let card = &snapshot.cards[0];
+            let row = card
                 .scorecard
                 .iter()
                 .find(|row| row.potential.is_some())
@@ -410,14 +731,92 @@ mod tests {
         }
         let snapshot = core.snapshot();
         assert!(snapshot.game_over);
-        assert!(snapshot.scorecard.iter().all(|row| row.score.is_some()));
+        assert_eq!(snapshot.cards.len(), 1);
+        assert!(snapshot.cards[0].scorecard.iter().all(|row| row.score.is_some()));
         assert_eq!(snapshot.log.len(), 26); // 13 rolls + 13 scores
+    }
+
+    /// Two humans alternate seats to a full board, and a winner (or tie) is
+    /// declared from the totals.
+    #[test]
+    fn two_players_alternate_to_a_winner() {
+        let mut core = Core::new(0x5EED, Mode::Hotseat);
+        let mut seats = Vec::new();
+        while !core.snapshot().game_over {
+            core.roll();
+            let snapshot = core.snapshot();
+            seats.push(snapshot.seat);
+            let card = &snapshot.cards[snapshot.seat];
+            let row = card
+                .scorecard
+                .iter()
+                .find(|row| row.potential.is_some())
+                .expect("an open box until the card is full");
+            core.score(row.id);
+        }
+        let snapshot = core.snapshot();
+        assert!(snapshot.game_over);
+        assert_eq!(snapshot.cards.len(), 2);
+        assert!(snapshot
+            .cards
+            .iter()
+            .all(|card| card.scorecard.iter().all(|row| row.score.is_some())));
+        // 13 turns each, strictly alternating 0, 1, 0, 1, …
+        assert_eq!(seats.len(), 26);
+        assert!(seats.chunks(2).all(|pair| pair == [0, 1]));
+        let totals = [snapshot.cards[0].total, snapshot.cards[1].total];
+        if totals[0] == totals[1] {
+            assert_eq!(snapshot.winner, None);
+        } else {
+            assert_eq!(snapshot.winner, Some(usize::from(totals[1] > totals[0])));
+        }
+    }
+
+    /// The Heuristic bot fills its own card when the human hands it the
+    /// turn; a full Easy game ends with both cards complete.
+    #[test]
+    fn easy_bot_plays_its_own_turns() {
+        let mut core = Core::new(0x1234, Mode::Easy);
+        while !core.snapshot().game_over {
+            core.roll();
+            let snapshot = core.snapshot();
+            // The human only ever acts on seat 0.
+            assert_eq!(snapshot.seat, 0);
+            assert!(snapshot.your_turn);
+            let row = snapshot.cards[0]
+                .scorecard
+                .iter()
+                .find(|row| row.potential.is_some())
+                .expect("an open box until the card is full");
+            core.score(row.id);
+        }
+        let snapshot = core.snapshot();
+        assert!(snapshot
+            .cards
+            .iter()
+            .all(|card| card.scorecard.iter().all(|row| row.score.is_some())));
+    }
+
+    /// With no rolls left and one box open, the Optimal bot must score it.
+    #[test]
+    fn best_move_takes_the_open_box() {
+        let mut solver = Solver::new();
+        let state = State::new(!Category::Chance.bit(), 0, false);
+        let query = Query {
+            state: state.index(),
+            dice: "12345".to_owned(),
+            rolls_left: 0,
+        };
+        match best_move(&mut solver, &query).expect("a move") {
+            BotMove::Score { id } => assert_eq!(id, "chance"),
+            BotMove::Reroll { .. } => panic!("must score with no rolls left"),
+        }
     }
 
     /// Holds persist across rerolls and feed the engine as kept dice.
     #[test]
     fn holds_survive_a_reroll() {
-        let mut core = Core::new(1);
+        let mut core = Core::new(1, Mode::Solo);
         core.roll();
         let before = core.faces;
         core.toggle_hold(0);
@@ -452,8 +851,8 @@ mod tests {
         assert!(rows[0].recommended);
     }
 
-    /// A joker query straight from a loaded state: the forced upper box
-    /// is the only category on offer, and the bonus rides on the EV.
+    /// A joker query straight from a loaded state: the forced upper box is
+    /// the only category on offer, and the bonus rides on the EV.
     #[test]
     fn joker_advice_offers_only_the_forced_box() {
         let mut solver = Solver::new();

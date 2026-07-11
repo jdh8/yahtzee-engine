@@ -105,7 +105,8 @@ against a [`View`]; the driver handles all bookkeeping.
 ## Play in the browser
 
 The [`web/`][web] crate wraps the engine in WebAssembly with the
-solver as a live advisor: <https://jdh8.github.io/yahtzee-engine/>.
+solver as a live advisor — play solo, hotseat two-player, or against the
+heuristic or optimal bot: <https://jdh8.github.io/yahtzee-engine/>.
 
 [Yahtzee]: https://en.wikipedia.org/wiki/Yahtzee
 [web]: https://github.com/jdh8/yahtzee-engine/tree/main/web

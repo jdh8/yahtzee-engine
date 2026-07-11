@@ -9,53 +9,114 @@
   import init, { WebGame } from './pkg/yahtzee_web.js';
   const out = document.getElementById('out');
   const say = (line) => { out.textContent += '\n' + line; };
+  // Score the first open row with a potential on the active card.
+  const scoreFirst = (game, s) => {
+    const row = s.cards[s.seat].scorecard.find((r) => r.potential !== null);
+    if (!row) throw new Error('no scorable row');
+    return JSON.parse(game.score(row.id));
+  };
   try {
     await init();
-    const game = new WebGame('12345');
-    let s = JSON.parse(game.snapshot());
-    if (s.turn !== 1 || s.rolled || s.total !== 0) throw new Error('bad initial snapshot');
 
-    // Play a full game: roll, hold two dice for fun, roll again, then
-    // score the first open row with a potential.
-    for (let turn = 0; turn < 13; turn++) {
-      s = JSON.parse(game.roll());
-      if (!s.rolled || s.rolls_left !== 2) throw new Error('first roll failed');
-      s = JSON.parse(game.toggle_hold(0));
-      if (!s.dice[0].held) throw new Error('hold failed');
-      s = JSON.parse(game.roll());
-      if (s.rolls_left !== 1) throw new Error('reroll failed');
-      const row = s.scorecard.find((r) => r.potential !== null);
-      if (!row) throw new Error('no scorable row');
-      s = JSON.parse(game.score(row.id));
+    // Solo: a full scripted game, holding two dice for fun each turn.
+    {
+      const game = new WebGame('12345', 'solo');
+      let s = JSON.parse(game.snapshot());
+      if (s.turn !== 1 || s.rolled || s.cards[0].total !== 0) throw new Error('bad initial snapshot');
+      for (let turn = 0; turn < 13; turn++) {
+        s = JSON.parse(game.roll());
+        if (!s.rolled || s.rolls_left !== 2) throw new Error('first roll failed');
+        s = JSON.parse(game.toggle_hold(0));
+        if (!s.dice[0].held) throw new Error('hold failed');
+        s = JSON.parse(game.roll());
+        if (s.rolls_left !== 1) throw new Error('reroll failed');
+        s = scoreFirst(game, s);
+      }
+      if (!s.game_over) throw new Error('game did not end after 13 scores');
+      if (s.cards[0].scorecard.some((r) => r.score === null)) throw new Error('card not full');
+      say(`SOLO-OK total=${s.cards[0].total}`);
     }
-    if (!s.game_over) throw new Error('game did not end after 13 scores');
-    if (s.scorecard.some((r) => r.score === null)) throw new Error('card not full');
-    say(`GAME-OK total=${s.total}`);
 
-    // The advisor: wait for the worker to build the table, then ask
-    // about a fresh game's first roll.
-    const fresh = new WebGame('99');
-    JSON.parse(fresh.roll());
-    const query = fresh.solver_query();
-    if (!query) throw new Error('no solver query after a roll');
+    // Hotseat: two humans alternate to a full board and a result.
+    {
+      const game = new WebGame('777', 'hotseat');
+      let s = JSON.parse(game.snapshot());
+      const seats = [];
+      while (!s.game_over) {
+        s = JSON.parse(game.roll());
+        seats.push(s.seat);
+        s = scoreFirst(game, s);
+      }
+      if (s.cards.length !== 2) throw new Error('hotseat needs two cards');
+      if (s.cards.some((c) => c.scorecard.some((r) => r.score === null))) throw new Error('a card not full');
+      if (seats.length !== 26) throw new Error('expected 26 turns');
+      say(`HOTSEAT-OK ${s.cards[0].total}-${s.cards[1].total} winner=${s.winner}`);
+    }
+
+    // Easy: the human plays seat 0; the Heuristic bot fills seat 1 itself.
+    {
+      const game = new WebGame('555', 'easy');
+      let s = JSON.parse(game.snapshot());
+      while (!s.game_over) {
+        if (s.seat !== 0 || !s.your_turn) throw new Error('human should only act on seat 0');
+        s = JSON.parse(game.roll());
+        s = scoreFirst(game, s);
+      }
+      if (s.cards.some((c) => c.scorecard.some((r) => r.score === null))) throw new Error('easy card not full');
+      say(`EASY-OK ${s.cards[0].total}-${s.cards[1].total}`);
+    }
+
+    // The advisor and the Optimal bot both need the worker's table.  Build
+    // it once, then check advice and one live bot turn against it.
     const worker = new Worker('./worker.js', { type: 'module' });
-    const rows = await new Promise((resolve, reject) => {
-      setTimeout(() => reject(new Error('advisor timed out')), 600000);
+    await new Promise((resolve, reject) => {
+      setTimeout(() => reject(new Error('table build timed out')), 600000);
       worker.onmessage = (e) => {
         if (e.data.type === 'progress') {
           out.textContent = out.textContent.replace(/\nBUILD.*$/, '');
           say(`BUILD ${Math.round(e.data.p * 14)}/14`);
-          if (e.data.p >= 1) worker.postMessage({ query });
-        } else if (e.data.type === 'advice') {
-          resolve(e.data.rows);
+          if (e.data.p >= 1) resolve();
         }
       };
     });
-    if (!rows.length || rows.length > 6) throw new Error('bad advice length');
-    if (!rows[0].recommended) throw new Error('no recommendation');
-    const sorted = rows.every((r, i) => i === 0 || rows[i - 1].ev >= r.ev);
-    if (!sorted) throw new Error('advice not sorted');
-    say(`ADVICE-OK best="${rows[0].action}" ev=${rows[0].ev.toFixed(2)}`);
+    // One message, resolved on the matching reply type.
+    const ask = (msg, type) => new Promise((resolve) => {
+      worker.onmessage = (e) => { if (e.data.type === type) resolve(e.data); };
+      worker.postMessage(msg);
+    });
+
+    // Advice on a fresh solo roll.
+    {
+      const fresh = new WebGame('99', 'solo');
+      JSON.parse(fresh.roll());
+      const query = fresh.solver_query();
+      if (!query) throw new Error('no solver query after a roll');
+      const { rows } = await ask({ query }, 'advice');
+      if (!rows.length || rows.length > 6) throw new Error('bad advice length');
+      if (!rows[0].recommended) throw new Error('no recommendation');
+      const sorted = rows.every((r, i) => i === 0 || rows[i - 1].ev >= r.ev);
+      if (!sorted) throw new Error('advice not sorted');
+      say(`ADVICE-OK best="${rows[0].action}" ev=${rows[0].ev.toFixed(2)}`);
+    }
+
+    // One live Optimal-bot turn: play seat 0, then drive seat 1 via the
+    // worker's best_move until it scores a box.
+    {
+      const game = new WebGame('42', 'hard');
+      let s = scoreFirst(game, JSON.parse(game.roll()));
+      if (!game.is_bot_turn()) throw new Error('bot should be on the clock');
+      for (let guard = 0; game.is_bot_turn(); guard++) {
+        if (guard > 10) throw new Error('bot turn did not terminate');
+        s = JSON.parse(game.bot_roll());
+        const q = game.bot_query();
+        if (!q) throw new Error('no bot query after a roll');
+        const { move } = await ask({ botMove: q }, 'botmove');
+        s = JSON.parse(game.bot_apply(move));
+      }
+      if (s.cards[1].scorecard.every((r) => r.score === null)) throw new Error('bot scored nothing');
+      say('HARD-OK bot filled a box');
+    }
+
     say('PASS');
   } catch (err) {
     say('FAIL: ' + err.message);

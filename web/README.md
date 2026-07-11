@@ -50,6 +50,11 @@ python3 -m http.server
 Click dice to hold them between rolls (or press `1`–`5`), `r` to roll,
 and score by clicking an open row on the card.
 
+Pick an opponent from the header menu: **Solo** (just you and the advisor),
+**2 Players** (hotseat, pass-and-play), or the computer at **Easy** (the
+heuristic bot) or **Hard** (the exact solver — perfect play).  Solo is the
+default; the choice sticks across visits.
+
 Click `Advisor` (or press `h`) for the exact solver's read on every
 decision: each keep and category with its expected final score, the
 optimal pick highlighted.  On first visit a web worker computes the

@@ -10,13 +10,19 @@
   <header>
     <h1>Yahtzee</h1>
     <div id="score" class="score"></div>
+    <select id="mode" class="quiet" title="Choose opponent">
+      <option value="solo">Solo</option>
+      <option value="hotseat">2 Players</option>
+      <option value="easy">vs Easy bot</option>
+      <option value="hard">vs Hard bot</option>
+    </select>
     <button id="newgame" class="quiet" title="Start a new game">New game</button>
     <button id="hinttoggle" class="quiet" title="Show/hide the advisor (h)"></button>
     <button id="logtoggle" class="quiet" title="Show/hide the log (l)"></button>
   </header>
   <main>
     <div class="board">
-      <section id="card" class="scorecard"></section>
+      <section id="cards" class="cards"></section>
       <section class="play">
         <div id="dice" class="dice"></div>
         <div class="actions">

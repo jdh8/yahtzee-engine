@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `web/`: an opponent menu in the browser demo — solo (with the advisor,
+  the default), hotseat two-player, and human-vs-bot at two strengths
+  (`Easy`, the heuristic bot; `Hard`, the exact solver as a perfect
+  opponent).  Both cards show at once, the active seat is highlighted, the
+  advisor follows the player to act, and a winner is called at the end.
+  The engine was already multiplayer; this widens only the front end.
+
 ## [0.1.0] - 2026-07-11
 
 ### Added
