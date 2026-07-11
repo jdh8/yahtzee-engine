@@ -108,7 +108,8 @@ impl Category {
 
 impl fmt::Display for Category {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
+        // `pad`, not `write_str`, so width and alignment flags work.
+        f.pad(self.name())
     }
 }
 
@@ -229,6 +230,13 @@ mod tests {
         }
         assert_eq!(Categories::UPPER | Categories::LOWER, Categories::ALL);
         assert_eq!(Categories::UPPER & Categories::LOWER, Categories::EMPTY);
+    }
+
+    #[test]
+    fn display_honors_width_flags() {
+        assert_eq!(format!("{}", Category::FullHouse), "Full House");
+        assert_eq!(format!("{:16}", Category::Aces), "Aces            ");
+        assert_eq!(format!("{:>6}", Category::Twos), "  Twos");
     }
 
     #[test]

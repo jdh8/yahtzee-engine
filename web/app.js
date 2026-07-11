@@ -23,6 +23,17 @@ let currentQuery = ''; // the decision the advice on screen must match
 
 const id = (x) => document.getElementById(x);
 
+// localStorage throws in storage-blocked browsers; a preference is not
+// worth aborting startup over.
+const store = {
+  get(key) {
+    try { return localStorage.getItem(key); } catch { return null; }
+  },
+  set(key, value) {
+    try { localStorage.setItem(key, value); } catch { /* keep playing */ }
+  },
+};
+
 async function main() {
   await init();
   worker = new Worker('./worker.js', { type: 'module' });
@@ -48,12 +59,12 @@ async function main() {
   // The preference sticks across visits.
   const toggleHint = () => {
     const hidden = id('hint').hidden = !id('hint').hidden;
-    localStorage.setItem('advisor', hidden ? 'hidden' : 'shown');
+    store.set('advisor', hidden ? 'hidden' : 'shown');
     updateHintButton();
     requestAdvice();
   };
   id('hinttoggle').onclick = toggleHint;
-  id('hint').hidden = localStorage.getItem('advisor') !== 'shown';
+  id('hint').hidden = store.get('advisor') !== 'shown';
   document.addEventListener('keydown', (e) => {
     if (e.metaKey || e.ctrlKey) return;
     if (e.key === 'r') act('roll');
@@ -200,8 +211,10 @@ function renderHint(rows) {
   hint.append(el('div', { className: 'hint-row hint-head' },
     el('span', {}, 'Action'), el('span', {}, 'Expected final score')));
   for (const r of rows) {
+    // The solver reports expected FURTHER points; add what's already
+    // banked so the column really is the expected final score.
     hint.append(el('div', { className: 'hint-row' + (r.recommended ? ' best' : '') },
-      el('span', {}, r.action), el('span', {}, r.ev.toFixed(1))));
+      el('span', {}, r.action), el('span', {}, (state.total + r.ev).toFixed(1))));
   }
 }
 

@@ -104,10 +104,11 @@ against a [`View`]; the driver handles all bookkeeping.
 
 ## Play in the browser
 
-The [`web/`](web/) crate wraps the engine in WebAssembly with the
+The [`web/`][web] crate wraps the engine in WebAssembly with the
 solver as a live advisor: <https://jdh8.github.io/yahtzee-engine/>.
 
 [Yahtzee]: https://en.wikipedia.org/wiki/Yahtzee
+[web]: https://github.com/jdh8/yahtzee-engine/tree/main/web
 [Verhoeff]: https://www-set.win.tue.nl/~wstomv/misc/yahtzee/
 [`State`]: https://docs.rs/yahtzee-engine/latest/yahtzee_engine/struct.State.html
 [`Game`]: https://docs.rs/yahtzee-engine/latest/yahtzee_engine/struct.Game.html

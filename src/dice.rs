@@ -90,10 +90,12 @@ impl Dice {
     /// Returns [`None`] unless the counts sum to exactly five.
     #[must_use]
     pub const fn from_counts(counts: [u8; 6]) -> Option<Self> {
-        let mut sum = 0u8;
+        // A u16 sum: u8 would wrap on adversarial counts in release
+        // builds and let a 261-die "roll" through as five.
+        let mut sum = 0u16;
         let mut i = 0;
         while i < 6 {
-            sum += counts[i];
+            sum += counts[i] as u16;
             i += 1;
         }
         if sum == 5 {
@@ -182,10 +184,11 @@ impl Keep {
     /// Returns [`None`] if the counts sum to more than five.
     #[must_use]
     pub const fn from_counts(counts: [u8; 6]) -> Option<Self> {
-        let mut sum = 0u8;
+        // A u16 sum, like `Dice::from_counts`: u8 would wrap in release.
+        let mut sum = 0u16;
         let mut i = 0;
         while i < 6 {
-            sum += counts[i];
+            sum += counts[i] as u16;
             i += 1;
         }
         if sum <= 5 {
@@ -335,6 +338,9 @@ mod tests {
         assert_eq!(Dice::from_counts([5, 0, 0, 0, 0, 0]), "11111".parse().ok());
         assert_eq!(Dice::from_counts([4, 0, 0, 0, 0, 0]), None);
         assert_eq!(Keep::from_counts([6, 0, 0, 0, 0, 0]), None);
+        // Counts summing to 5 mod 256 must not sneak past validation.
+        assert_eq!(Dice::from_counts([200, 61, 0, 0, 0, 0]), None);
+        assert_eq!(Keep::from_counts([255, 6, 0, 0, 0, 0]), None);
         assert_eq!("1344".parse::<Dice>(), Err(ParseDiceError::WrongCount));
         assert_eq!("134467".parse::<Dice>(), Err(ParseDiceError::InvalidFace));
         assert_eq!("".parse::<Keep>(), Ok(Keep::EMPTY));

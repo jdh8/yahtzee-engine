@@ -60,6 +60,10 @@ impl<'a> View<'a> {
     }
 
     /// The categories the dice may legally be scored in.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no dice are showing, like [`dice`](Self::dice).
     #[must_use]
     pub fn legal_categories(&self) -> Categories {
         self.state().legal_categories(self.dice())

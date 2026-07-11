@@ -24,12 +24,14 @@ fn measure(name: &str, strategy: &mut dyn Strategy, games: u32) {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    // Order-independent: any numeric argument is the game count, so
+    // `arena -- --optimal` alone works too.
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let games: u32 = args
-        .next()
-        .and_then(|arg| arg.parse().ok())
+        .iter()
+        .find_map(|arg| arg.parse().ok())
         .unwrap_or(10_000);
-    let optimal = args.any(|arg| arg == "--optimal");
+    let optimal = args.iter().any(|arg| arg == "--optimal");
 
     measure("heuristic", &mut HeuristicBot::new(), games);
     if optimal {

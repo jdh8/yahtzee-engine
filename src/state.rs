@@ -112,8 +112,9 @@ impl State {
     /// Rebuilds a state from [`Self::index`].
     ///
     /// Returns [`None`] for indices that violate the invariants: an upper
-    /// subtotal the scored categories cannot reach, or a Yahtzee-50 flag
-    /// without the Yahtzee box scored.
+    /// subtotal beyond what the scored upper categories can total (or
+    /// beyond the 63 cap), or a Yahtzee-50 flag without the Yahtzee box
+    /// scored.
     #[must_use]
     pub const fn from_index(index: usize) -> Option<Self> {
         if index >= 1 << 20 {

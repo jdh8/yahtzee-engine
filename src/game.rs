@@ -6,7 +6,8 @@ use crate::{Category, Dice, Keep, ScoreDelta, Scorecard, TurnAction, View};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Phase {
     /// Dice are due: feed a roll with [`Game::roll`] or
-    /// [`Game::roll_with`](Game::roll_with).
+    /// `Game::roll_with` (feature `rand`; not linked so docs build
+    /// without it).
     AwaitingRoll,
     /// Dice are showing: the acting player decides with [`Game::act`].
     AwaitingAction,
@@ -55,8 +56,8 @@ pub enum GameError {
 /// Players act in seat order, thirteen rounds each.  The primitive input
 /// is deterministic dice *injection* — [`roll`](Self::roll) takes the
 /// complete five-die result, which makes replays and front ends trivial
-/// and keeps the rules free of randomness.  [`roll_with`](Self::roll_with)
-/// rolls for you behind the `rand` feature.
+/// and keeps the rules free of randomness.  `Game::roll_with` rolls for
+/// you behind the `rand` feature.
 ///
 /// Illegal inputs are rejected with a [`GameError`] and leave the game
 /// unchanged, so interactive callers can simply retry.
@@ -120,10 +121,14 @@ impl Game {
     }
 
     /// How many rolls remain this turn: 3 before the first roll, 0 after
-    /// the third, when only scoring is left.
+    /// the third (when only scoring is left) and once the game is over.
     #[must_use]
     pub const fn rolls_left(&self) -> u8 {
-        3 - self.rolls_used
+        if self.is_over() {
+            0
+        } else {
+            3 - self.rolls_used
+        }
     }
 
     /// The dice held for the pending roll; empty at the start of a turn.
@@ -326,6 +331,7 @@ mod tests {
         }
         assert!(game.is_over());
         assert_eq!(game.phase(), Phase::Finished);
+        assert_eq!(game.rolls_left(), 0);
         assert_eq!(game.roll(dice("13446")), Err(GameError::Finished));
         assert_eq!(game.totals().len(), 2);
     }

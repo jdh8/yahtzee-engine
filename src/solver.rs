@@ -176,7 +176,9 @@ impl Solver {
     ///
     /// # Panics
     ///
-    /// Panics if `filled > 13`.
+    /// Panics if `filled > 13`, or if the tiers above `filled` have not
+    /// been solved yet — solving out of order would silently poison the
+    /// table otherwise.
     pub fn solve_tier(&mut self, filled: u32) {
         assert!(filled <= 13, "a card has 13 categories");
         let masks: Vec<Categories> = (0..=Categories::ALL.bits())
@@ -198,6 +200,12 @@ impl Solver {
             .flat_map(|&mask| solve_mask(values, tables, mask))
             .collect();
         for (index, value) in results {
+            // A finite value needs every successor solved; an unsolved
+            // successor's NaN turns the whole state's value non-finite.
+            assert!(
+                value.is_finite(),
+                "solve_tier({filled}) before its successor tiers: solve from 13 down to 0"
+            );
             self.values[index] = value;
         }
     }
@@ -250,8 +258,9 @@ impl Solver {
         self.values[state.index()]
     }
 
-    /// The expected final score of scoring `dice` in `category` now and
-    /// playing on optimally.
+    /// The expected further score of scoring `dice` in `category` now
+    /// and playing on optimally: the write, its bonuses, and everything
+    /// after — points already on the card are not included.
     ///
     /// Returns [`None`] if the category is illegal here; see
     /// [`State::legal_categories`].
@@ -260,14 +269,14 @@ impl Solver {
         Some(f64::from(delta.reward()) + self.value(delta.next))
     }
 
-    /// The expected final score of holding `keep` and rerolling the rest,
-    /// with `rolls_left` rolls remaining (clamped to the turn's two
-    /// rerolls).
+    /// The expected further score of holding `keep` and rerolling the
+    /// rest, with `rolls_left` rolls remaining (clamped to the turn's
+    /// two rerolls).
     ///
-    /// Returns [`None`] if no rolls remain or `keep` is not part of
-    /// `dice`.
+    /// Returns [`None`] if the card is full, no rolls remain, or `keep`
+    /// is not part of `dice`.
     pub fn keep_ev(&mut self, state: State, dice: Dice, keep: Keep, rolls_left: u8) -> Option<f64> {
-        if rolls_left == 0 || !dice.contains(keep) {
+        if state.is_full() || rolls_left == 0 || !dice.contains(keep) {
             return None;
         }
         self.value(state);
@@ -562,5 +571,16 @@ mod tests {
             solver.keep_ev(state, roll, "11".parse().expect("keep"), 1),
             None
         );
+        // A full card has nothing to reroll for.
+        let full = State::new(Categories::ALL, 63, true);
+        assert_eq!(solver.keep_ev(full, roll, Keep::EMPTY, 2), None);
+    }
+
+    /// Solving a tier before its successors must fail loudly, not
+    /// poison the table with non-finite values.
+    #[test]
+    #[should_panic]
+    fn out_of_order_tiers_are_rejected() {
+        Solver::new().solve_tier(11);
     }
 }
