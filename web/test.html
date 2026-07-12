@@ -53,7 +53,8 @@
       say(`HOTSEAT-OK ${s.cards[0].total}-${s.cards[1].total} winner=${s.winner}`);
     }
 
-    // Easy: the human plays seat 0; the Heuristic bot fills seat 1 itself.
+    // Easy: the human plays seat 0; the Heuristic bot's turn is driven move
+    // by move from JS (bot_roll / heuristic_move / bot_apply), as app.js does.
     {
       const game = new WebGame('555', 'easy');
       let s = JSON.parse(game.snapshot());
@@ -61,6 +62,12 @@
         if (s.seat !== 0 || !s.your_turn) throw new Error('human should only act on seat 0');
         s = JSON.parse(game.roll());
         s = scoreFirst(game, s);
+        while (game.is_bot_turn()) {
+          s = JSON.parse(game.bot_roll());
+          const mv = game.heuristic_move();
+          if (!mv) throw new Error('no heuristic move on the bot clock');
+          s = JSON.parse(game.bot_apply(mv));
+        }
       }
       if (s.cards.some((c) => c.scorecard.some((r) => r.score === null))) throw new Error('easy card not full');
       say(`EASY-OK ${s.cards[0].total}-${s.cards[1].total}`);

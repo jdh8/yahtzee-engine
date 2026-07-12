@@ -32,11 +32,17 @@ jobs:
     - name: Build wasm
       run: wasm-pack build --release --target web
       working-directory: web
+    # Precompute the solver table so the advisor loads instantly instead of
+    # solving on every page load; gzip it (~4.5 MB) for the worker to fetch.
+    - name: Precompute solver table
+      run: |
+        cargo run --release --features parallel --example dump > web/solver.bin
+        gzip -9 web/solver.bin
     - name: Stage static site
       run: |
         cd web
         mkdir _site
-        cp -r index.html app.js worker.js style.css pkg _site/
+        cp -r index.html app.js worker.js style.css pkg solver.bin.gz _site/
     - uses: actions/upload-pages-artifact@v5
       with:
         path: web/_site

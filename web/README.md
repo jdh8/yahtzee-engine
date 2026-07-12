@@ -22,6 +22,17 @@ wasm-bindgen target/wasm32-unknown-unknown/release/yahtzee_web.wasm \
 steps into one command and picks a matching `wasm-bindgen` for you, if
 you prefer it.
 
+Optionally precompute the solver table so the advisor loads instantly
+instead of solving in the browser on first visit (deploy does this):
+
+```console
+cargo run --release --features parallel --example dump > solver.bin
+gzip -9 solver.bin                                # writes ./solver.bin.gz
+```
+
+Without it the worker falls back to building the table tier by tier, as
+before — the game is playable throughout either way.
+
 Notes:
 
 - `.cargo/config.toml` clears a global `-Ctarget-cpu=native` for the wasm
@@ -57,14 +68,18 @@ default; the choice sticks across visits.
 
 Click `Advisor` (or press `h`) for the exact solver's read on every
 decision: each keep and category with its expected final score, the
-optimal pick highlighted.  On first visit a web worker computes the
-full optimal-play table in the background — the game is playable
-immediately, and the button counts up `n/14` until the advisor is live.
+optimal pick highlighted.  A web worker loads the precomputed
+optimal-play table (`solver.bin.gz`, shipped by deploy) in the
+background; where that blob is absent it computes the table instead and
+the button counts up `n/14`.  Either way the game is playable
+immediately.
 
 ## Deploy
 
-`pkg/`, `index.html`, `app.js`, `worker.js`, and `style.css` are all
-static — push them to GitHub Pages or any static host.
+`pkg/`, `index.html`, `app.js`, `worker.js`, `style.css`, and the
+precomputed `solver.bin.gz` (see Build) are all static — push them to
+GitHub Pages or any static host.  The Pages workflow builds and stages
+them for you on push to `main`.
 
 ## Test
 

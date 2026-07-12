@@ -671,6 +671,22 @@ impl WebSolver {
         Self::default()
     }
 
+    /// A ready solver from a precomputed value table (the `examples/dump`
+    /// blob: a raw little-endian `f64` array of `1 << 20` entries), so the
+    /// worker loads instead of solving.  [`None`] on a wrong-sized blob, so
+    /// the caller can fall back to [`build_step`](Self::build_step).
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<WebSolver> {
+        let values: Vec<f64> = bytes
+            .chunks_exact(8)
+            .map(|b| f64::from_le_bytes(b.try_into().expect("chunks_exact(8)")))
+            .collect();
+        (values.len() == 1 << 20).then(|| WebSolver {
+            solver: Solver::from_table(values),
+            tiers_done: 14,
+        })
+    }
+
     /// Solves the next tier and returns overall progress in `0.0..=1.0`.
     ///
     /// Fourteen calls build the whole table (tiers 13 down to 0); extra

@@ -167,6 +167,31 @@ impl Solver {
         !self.values[state.index()].is_nan()
     }
 
+    /// The raw value table, `1 << 20` entries keyed by [`State::index`],
+    /// [`f64::NAN`] where unsolved.  Pair with [`from_table`](Self::from_table)
+    /// to precompute the table once and reload it (e.g. ship it to a browser
+    /// rather than solving on every page load).
+    #[must_use]
+    pub fn table(&self) -> &[f64] {
+        &self.values
+    }
+
+    /// A solver backed by a table from [`table`](Self::table), skipping the
+    /// solve.  The dice tables are rebuilt (cheap); only the values are
+    /// carried in.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `values.len() == 1 << 20`.
+    #[must_use]
+    pub fn from_table(values: Vec<f64>) -> Self {
+        assert_eq!(values.len(), 1 << 20, "a value table is 1 << 20 entries");
+        Self {
+            values,
+            tables: DiceTables::new(),
+        }
+    }
+
     /// Solves every state with exactly `filled` categories scored.
     ///
     /// Tiers must be solved from 13 down to 0; [`solve`](Self::solve)
@@ -582,5 +607,20 @@ mod tests {
     #[should_panic]
     fn out_of_order_tiers_are_rejected() {
         Solver::new().solve_tier(11);
+    }
+
+    /// A table exported and reloaded (as the web front end ships it) answers
+    /// bit-identically, no re-solving.
+    #[test]
+    fn from_table_round_trips() {
+        let state = State::new(!Category::Chance.bit(), 0, false);
+        let mut solved = Solver::new();
+        let value = solved.value(state);
+        let mut reloaded = Solver::from_table(solved.table().to_vec());
+        assert!(
+            reloaded.is_solved(state),
+            "reloaded table keeps solved states"
+        );
+        assert_eq!(reloaded.value(state).to_bits(), value.to_bits());
     }
 }

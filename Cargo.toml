@@ -47,6 +47,9 @@ harness = false
 name = "solve"
 
 [[example]]
+name = "dump"
+
+[[example]]
 name = "play"
 required-features = ["rand"]
 
