@@ -299,58 +299,39 @@ impl Core {
         if let Ok(Some(delta)) = self.game.act(TurnAction::Score(category)) {
             let line = self.score_line(category, &delta);
             self.log(seat, line);
-            self.autoplay_bot();
         }
     }
 
-    /// Plays the Heuristic bot's whole turn(s) in place — the loop from
-    /// `examples/play.rs`.  A no-op outside Easy mode or the bot's seat.
-    fn autoplay_bot(&mut self) {
-        while self.mode == Mode::Easy
-            && !self.game.is_over()
-            && self.mode.bot_seat() == Some(self.game.seat())
-        {
-            let seat = self.game.seat();
-            let dice = self.game.roll_with(&mut self.rng).expect("a roll is due");
-            self.log(seat, format!("Turn {}: rolled {dice}", self.game.round() + 1));
-            loop {
-                let action = {
-                    let view = self.game.view();
-                    if view.rolls_left() > 0 {
-                        self.bot.choose_action(&view)
-                    } else {
-                        TurnAction::Score(self.bot.choose_category(&view))
-                    }
-                };
-                match action {
-                    TurnAction::Reroll(keep) => {
-                        self.game
-                            .act(TurnAction::Reroll(keep))
-                            .expect("the bot rerolls legally");
-                        let dice = self.game.roll_with(&mut self.rng).expect("a roll is due");
-                        self.log(seat, format!("keeps [{keep}], rolled {dice}"));
-                    }
-                    TurnAction::Score(category) => {
-                        let delta = self
-                            .game
-                            .act(TurnAction::Score(category))
-                            .expect("the bot scores legally")
-                            .expect("scoring returns a delta");
-                        let line = self.score_line(category, &delta);
-                        self.log(seat, line);
-                        break;
-                    }
-                }
+    /// The Heuristic (Easy) bot's move for the current roll, in the JSON
+    /// [`bot_apply`](Core::bot_apply) consumes — the local counterpart to the
+    /// worker's `best_move` for the Optimal bot, so JS animates both bots
+    /// through the same `bot_roll` / `bot_apply` loop.  [`None`] unless the
+    /// Easy bot is on the clock with dice showing.
+    fn heuristic_move(&mut self) -> Option<BotMove> {
+        if self.mode != Mode::Easy || !self.is_bot_turn() || self.game.dice().is_none() {
+            return None;
+        }
+        let action = {
+            let view = self.game.view();
+            if view.rolls_left() > 0 {
+                self.bot.choose_action(&view)
+            } else {
+                TurnAction::Score(self.bot.choose_category(&view))
             }
-        }
+        };
+        Some(match action {
+            TurnAction::Reroll(keep) => BotMove::Reroll { keep: keep.to_string() },
+            TurnAction::Score(category) => BotMove::Score {
+                id: category_id(category).to_owned(),
+            },
+        })
     }
 
-    /// Whether the Optimal bot is on the clock and awaits main-thread
-    /// orchestration (`bot_roll` / `bot_apply`).
+    /// Whether a bot is on the clock and awaits main-thread orchestration
+    /// (`bot_roll` / `bot_apply`).  Both bots animate their turn move by move
+    /// from JS: the Optimal bot asks the worker, the Easy bot `heuristic_move`.
     fn is_bot_turn(&self) -> bool {
-        self.mode == Mode::Hard
-            && !self.game.is_over()
-            && self.mode.bot_seat() == Some(self.game.seat())
+        !self.game.is_over() && self.mode.bot_seat() == Some(self.game.seat())
     }
 
     /// Mirrors the engine's dice into the positional tray, marking the dice
@@ -661,6 +642,16 @@ impl WebGame {
         }
         self.snapshot()
     }
+
+    /// The Easy bot's next move as the JSON [`bot_apply`](Self::bot_apply)
+    /// consumes, or empty if it is not on the clock.  Lets JS drive the
+    /// Heuristic bot move by move — no worker, no solver table.
+    pub fn heuristic_move(&mut self) -> String {
+        self.core
+            .heuristic_move()
+            .map(|mv| serde_json::to_string(&mv).expect("a move serializes"))
+            .unwrap_or_default()
+    }
 }
 
 /// The optimal-play table, built one tier per call inside a worker.
@@ -794,6 +785,18 @@ mod tests {
                 .find(|row| row.potential.is_some())
                 .expect("an open box until the card is full");
             core.score(row.id);
+            // The Easy bot's turn is now driven from JS move by move, exactly
+            // like the Optimal bot; mirror that loop here.
+            while core.is_bot_turn() {
+                core.bot_roll();
+                assert!(core.snapshot().rolled, "the bot's dice show while it plays");
+                let mv = core
+                    .heuristic_move()
+                    .expect("a move while the Easy bot is on the clock");
+                core.bot_apply(&mv);
+            }
+            // The bot's dice never linger into the human's next turn.
+            assert!(!core.snapshot().rolled);
         }
         let snapshot = core.snapshot();
         assert!(snapshot

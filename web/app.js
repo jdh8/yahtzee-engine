@@ -4,10 +4,9 @@
 // worker (worker.js): the game is playable immediately while the worker
 // builds the solver table, and the Advisor panel lights up when it's ready.
 //
-// Modes: solo, hotseat two-player, and human-vs-bot (easy/hard).  The
-// Heuristic bot plays its turn inside the wasm `score()` call, so nothing
-// extra happens here; the Optimal bot has no table on the main thread, so
-// its turn is driven move by move against the worker (playBotTurn).
+// Modes: solo, hotseat two-player, and human-vs-bot (easy/hard).  Both bots
+// animate their turn move by move via playBotTurn: the Optimal bot asks the
+// worker for each move, the Easy bot decides in-process (`heuristic_move`).
 import init, { WebGame } from './pkg/yahtzee_web.js';
 
 // Pip layout per face value, as cells of a 3×3 row-major grid.
@@ -126,11 +125,14 @@ function act(method, ...args) {
   if (game.is_bot_turn()) playBotTurn();
 }
 
-/** Drives the Optimal bot's whole turn against the worker, one roll and one
- *  decision at a time.  Waits for the solver table if it is still building. */
+/** Drives a bot's whole turn, one roll and one decision at a time: the
+ *  Optimal bot asks the worker (waiting for the solver table if it is still
+ *  building), the Easy bot decides in-process. */
 async function playBotTurn() {
   if (botRunning || !game.is_bot_turn()) return;
-  if (solverProgress < 1) {
+  // Only the Optimal bot needs the worker's solver table; the Easy bot
+  // decides in-process, so it can play before the table is built.
+  if (mode === 'hard' && solverProgress < 1) {
     botPending = true;
     render();
     return;
@@ -142,15 +144,34 @@ async function playBotTurn() {
       state = JSON.parse(game.bot_roll());
       render();
       await sleep(600);
-      const query = game.bot_query();
-      if (!query) break;
-      const move = await new Promise((resolve) => {
-        botMoveResolve = resolve;
-        worker.postMessage({ botMove: query });
-      });
-      state = JSON.parse(game.bot_apply(move));
+      // Optimal bot asks the worker; Easy bot decides locally.
+      let move;
+      if (mode === 'hard') {
+        const query = game.bot_query();
+        if (!query) break;
+        move = await new Promise((resolve) => {
+          botMoveResolve = resolve;
+          worker.postMessage({ botMove: query });
+        });
+      } else {
+        move = game.heuristic_move();
+        if (!move) break;
+      }
+      // Keep the dice the bot just acted on, to freeze them on screen if this
+      // move scores.
+      const shownDice = state.dice;
+      const next = JSON.parse(game.bot_apply(move));
+      // A reroll clears the engine's dice; don't repaint the blank tray — the
+      // old dice hold until the next roll, instead of flashing to empty slots.
+      if (game.is_bot_turn()) { state = next; continue; }
+      // A score ends the turn.  Freeze the scoring dice beside the freshly
+      // filled card for a beat — shown but not holdable (`frozen`) — so the
+      // human can read what the bot made, then clear to their own empty tray.
+      state = { ...next, dice: shownDice, rolled: true, frozen: true };
       render();
-      await sleep(400);
+      await sleep(1800);
+      state = next;
+      render();
     }
   } finally {
     botRunning = false;
@@ -183,7 +204,8 @@ function requestAdvice() {
 function turnOwner(s) {
   const label = s.cards[s.seat].label;
   if (label === 'Bot') {
-    return solverProgress < 1
+    // Only the Optimal bot waits on the solver table; the Easy bot plays now.
+    return mode === 'hard' && solverProgress < 1
       ? `Bot is thinking… (building ${Math.round(solverProgress * 14)}/14)`
       : 'Bot is playing…';
   }
@@ -217,7 +239,7 @@ function render() {
 
   const roll = id('roll');
   roll.textContent = `Roll (${s.rolls_left} left)`;
-  roll.disabled = !s.your_turn || s.rolls_left === 0;
+  roll.disabled = !s.your_turn || s.rolls_left === 0 || s.frozen;
 
   renderDice(s);
   renderCards(s);
@@ -236,7 +258,7 @@ function renderDice(s) {
       tray.append(el('div', { className: 'die slot' }));
       return;
     }
-    const canHold = s.your_turn && s.rolls_left > 0;
+    const canHold = s.your_turn && s.rolls_left > 0 && !s.frozen;
     const node = el('div', {
       className: 'die' + (die.held ? ' held' : '') + (canHold ? ' clickable' : ''),
       title: canHold ? `Hold/release (${i + 1})` : '',
